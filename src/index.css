@@ -1,0 +1,299 @@
+@import "tailwindcss";
+
+/* ==========================================================================
+   LangCore Live2D Studio — Material Design 3 + Apple HIG Design System
+   Seed Primary: #2E66E5 (LangCore Sapphire)
+   Secondary:    #3BA0F2 (Sky Cyan)
+   Tertiary:     #49C936 (Neon Lime Accents)
+   ========================================================================== */
+
+:root,
+[data-theme="light"] {
+  color-scheme: light;
+
+  /* MD3 Tonal Palette — Light */
+  --md-sys-color-primary: #2557d6;
+  --md-sys-color-on-primary: #ffffff;
+  --md-sys-color-primary-container: #dbe4ff;
+  --md-sys-color-on-primary-container: #0b2463;
+
+  --md-sys-color-secondary: #1e6fa8;
+  --md-sys-color-on-secondary: #ffffff;
+  --md-sys-color-secondary-container: #d3ebff;
+  --md-sys-color-on-secondary-container: #002b47;
+
+  --md-sys-color-tertiary: #238626;
+  --md-sys-color-tertiary-container: #cffad0;
+  --md-sys-color-on-tertiary-container: #073309;
+
+  --md-sys-color-error: #ba1a1a;
+  --md-sys-color-error-container: #ffdad6;
+  --md-sys-color-on-error-container: #410002;
+
+  /* MD3 Surface Hierarchy */
+  --md-sys-color-surface: #f4f6fb;
+  --md-sys-color-surface-dim: #e5e9f2;
+  --md-sys-color-surface-container-lowest: #ffffff;
+  --md-sys-color-surface-container-low: #f7f9fd;
+  --md-sys-color-surface-container: #eef2f9;
+  --md-sys-color-surface-container-high: #e6ebf4;
+  --md-sys-color-surface-container-highest: #dce3f0;
+
+  --md-sys-color-on-surface: #141b29;
+  --md-sys-color-on-surface-variant: #4d586e;
+  --md-sys-color-outline: #77839b;
+  --md-sys-color-outline-variant: rgba(20, 27, 41, 0.1);
+
+  /* Apple HIG Materials & Vibrancy */
+  --hig-glass-bg: rgba(255, 255, 255, 0.76);
+  --hig-glass-elevated: rgba(255, 255, 255, 0.88);
+  --hig-glass-border: rgba(255, 255, 255, 0.65);
+  --hig-separator: rgba(20, 27, 41, 0.08);
+  --hig-shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.06), 0 1px 3px rgba(15, 23, 42, 0.04);
+  --hig-shadow-md: 0 8px 28px -6px rgba(15, 23, 42, 0.09), 0 2px 6px rgba(15, 23, 42, 0.04);
+  --hig-shadow-lg: 0 18px 48px -12px rgba(15, 23, 42, 0.14), 0 4px 12px rgba(15, 23, 42, 0.05);
+
+  /* Stage Backdrop */
+  --stage-radial-a: #f9fbff;
+  --stage-radial-b: #e6eefc;
+  --stage-grid: rgba(37, 87, 214, 0.065);
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* MD3 Tonal Palette — Dark */
+  --md-sys-color-primary: #8cb2ff;
+  --md-sys-color-on-primary: #07225e;
+  --md-sys-color-primary-container: #1b3d91;
+  --md-sys-color-on-primary-container: #dbe4ff;
+
+  --md-sys-color-secondary: #76ccf8;
+  --md-sys-color-on-secondary: #00344f;
+  --md-sys-color-secondary-container: #0c4b73;
+  --md-sys-color-on-secondary-container: #d3ebff;
+
+  --md-sys-color-tertiary: #6ef24c;
+  --md-sys-color-tertiary-container: #144d17;
+  --md-sys-color-on-tertiary-container: #cffad0;
+
+  --md-sys-color-error: #ffb4ab;
+  --md-sys-color-error-container: #93000a;
+  --md-sys-color-on-error-container: #ffdad6;
+
+  /* MD3 Surface Hierarchy */
+  --md-sys-color-surface: #0e131f;
+  --md-sys-color-surface-dim: #0a0e18;
+  --md-sys-color-surface-container-lowest: #090d16;
+  --md-sys-color-surface-container-low: #131a29;
+  --md-sys-color-surface-container: #182032;
+  --md-sys-color-surface-container-high: #202a40;
+  --md-sys-color-surface-container-highest: #29354f;
+
+  --md-sys-color-on-surface: #edf2ff;
+  --md-sys-color-on-surface-variant: #9ba8c2;
+  --md-sys-color-outline: #6c7994;
+  --md-sys-color-outline-variant: rgba(237, 242, 255, 0.1);
+
+  /* Apple HIG Dark Frosted Materials */
+  --hig-glass-bg: rgba(19, 26, 41, 0.74);
+  --hig-glass-elevated: rgba(26, 35, 54, 0.84);
+  --hig-glass-border: rgba(255, 255, 255, 0.1);
+  --hig-separator: rgba(255, 255, 255, 0.08);
+  --hig-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.25);
+  --hig-shadow-md: 0 10px 30px -6px rgba(0, 0, 0, 0.45);
+  --hig-shadow-lg: 0 24px 60px -12px rgba(0, 0, 0, 0.65);
+
+  /* Stage Backdrop */
+  --stage-radial-a: #151e31;
+  --stage-radial-b: #0b101b;
+  --stage-grid: rgba(140, 178, 255, 0.07);
+}
+
+* {
+  box-sizing: border-box;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  height: 100dvh;
+  overflow: hidden;
+  overscroll-behavior: none;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Inter", system-ui, sans-serif;
+  background-color: var(--md-sys-color-surface);
+  color: var(--md-sys-color-on-surface);
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.font-mono-num {
+  font-family: "SF Mono", "JetBrains Mono", ui-monospace, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Apple HIG Frosted Glass Panel */
+.hig-material {
+  background: var(--hig-glass-bg);
+  backdrop-filter: blur(24px) saturate(185%);
+  -webkit-backdrop-filter: blur(24px) saturate(185%);
+  border: 1px solid var(--hig-glass-border);
+  box-shadow: var(--hig-shadow-md);
+}
+
+.hig-material-elevated {
+  background: var(--hig-glass-elevated);
+  backdrop-filter: blur(32px) saturate(200%);
+  -webkit-backdrop-filter: blur(32px) saturate(200%);
+  border: 1px solid var(--hig-glass-border);
+  box-shadow: var(--hig-shadow-lg);
+}
+
+/* MD3 Expressive State Layer */
+.md3-interactive {
+  position: relative;
+  transition:
+    background-color 180ms cubic-bezier(0.2, 0, 0, 1),
+    transform 160ms cubic-bezier(0.2, 0, 0, 1),
+    box-shadow 180ms cubic-bezier(0.2, 0, 0, 1),
+    border-color 180ms ease;
+}
+
+.md3-interactive:active {
+  transform: scale(0.98);
+}
+
+/* Tactile MD3 + Apple HIG Precision Range Slider */
+input[type="range"].studio-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 22px;
+  background: transparent;
+  cursor: pointer;
+  margin: 0;
+}
+
+input[type="range"].studio-slider:focus {
+  outline: none;
+}
+
+input[type="range"].studio-slider::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 9999px;
+  background: var(--md-sys-color-surface-container-highest);
+}
+
+input[type="range"].studio-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 9999px;
+  background: var(--md-sys-color-primary);
+  border: 2.5px solid var(--md-sys-color-surface-container-lowest);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.28);
+  margin-top: -5px;
+  transition: transform 140ms cubic-bezier(0.2, 0, 0, 1), box-shadow 140ms ease;
+}
+
+input[type="range"].studio-slider:hover::-webkit-slider-thumb {
+  transform: scale(1.16);
+  box-shadow: 0 0 0 5px color-mix(in srgb, var(--md-sys-color-primary) 18%, transparent);
+}
+
+input[type="range"].studio-slider:active::-webkit-slider-thumb {
+  transform: scale(1.08);
+  box-shadow: 0 0 0 7px color-mix(in srgb, var(--md-sys-color-primary) 26%, transparent);
+}
+
+/* Touch devices (iOS / Android): generous 44px-feel hit target & tactile thumb */
+@media (pointer: coarse) {
+  input[type="range"].studio-slider {
+    height: 30px;
+  }
+  input[type="range"].studio-slider::-webkit-slider-thumb {
+    width: 20px;
+    height: 20px;
+    margin-top: -7px;
+  }
+}
+
+/* Mobile Sheet Spring Entrance */
+@keyframes sheetSlideUp {
+  from {
+    opacity: 0;
+    transform: translateY(18px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.mobile-sheet-enter {
+  animation: sheetSlideUp 220ms cubic-bezier(0.2, 0.9, 0.25, 1) forwards;
+}
+
+.safe-top {
+  padding-top: max(8px, env(safe-area-inset-top));
+}
+
+.safe-bottom {
+  padding-bottom: max(10px, env(safe-area-inset-bottom));
+}
+
+/* Subtle custom scrollbars (Apple HIG overlay style) */
+.studio-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.studio-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.studio-scroll::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--md-sys-color-on-surface) 16%, transparent);
+  border-radius: 999px;
+}
+
+.studio-scroll::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--md-sys-color-on-surface) 28%, transparent);
+}
+
+/* Transparent Checkerboard Backdrop */
+.checker-backdrop {
+  background-image:
+    linear-gradient(45deg, rgba(128, 138, 160, 0.14) 25%, transparent 25%),
+    linear-gradient(-45deg, rgba(128, 138, 160, 0.14) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, rgba(128, 138, 160, 0.14) 75%),
+    linear-gradient(-45deg, transparent 75%, rgba(128, 138, 160, 0.14) 75%);
+  background-size: 20px 20px;
+  background-position: 0 0, 0 10px, 10px -10px, -10px 0px;
+}
+
+/* Studio Stage Blueprint Grid */
+.studio-stage-grid {
+  background-image:
+    radial-gradient(circle at 50% 42%, var(--stage-radial-a) 0%, var(--stage-radial-b) 100%);
+}
+
+.studio-stage-grid::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background-image:
+    linear-gradient(to right, var(--stage-grid) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--stage-grid) 1px, transparent 1px);
+  background-size: 32px 32px;
+  mask-image: radial-gradient(ellipse 75% 75% at 50% 48%, black 35%, transparent 100%);
+}
