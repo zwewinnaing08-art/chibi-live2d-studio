@@ -118,46 +118,55 @@ export class MultiPendulumChain {
     stiffnessMult = 1,
     dampingMult = 1
   ): number[] {
-    const out: number[] = new Array(this.nodes.length);
-    let parentAccel = rootImpulse;
-    let parentAngle = targetAngle;
+    const clampedDt = Math.min(Math.max(dt, 0.001), 0.05);
+    const substeps = Math.max(1, Math.min(8, Math.ceil(clampedDt * 120)));
+    const h = clampedDt / substeps;
 
-    for (let i = 0; i < this.nodes.length; i++) {
-      const cfg = this.configs[i];
-      const st = this.nodes[i];
-      st.prevAngle = st.angle;
+    // Soft-limit impulse so sudden cursor snaps or slider jumps never explode the ODE
+    const safeRootImpulse = 22 * Math.tanh(rootImpulse / 22);
+    const safeStiff = Math.max(0.25, Math.min(2.2, stiffnessMult));
+    const safeDamp = Math.max(0.45, Math.min(2.5, dampingMult));
 
-      // Coupled restoring force toward parent + inertial lag from parent acceleration
-      const k = (cfg.stiffness * stiffnessMult) / Math.max(0.35, cfg.length);
-      const c = cfg.damping * dampingMult;
-      const force = (parentAngle - st.angle) * k + parentAccel * cfg.reaction;
+    for (let s = 0; s < substeps; s++) {
+      let parentAccel = safeRootImpulse;
+      let parentAngle = targetAngle;
 
-      st.vel += force * dt;
-      st.vel *= Math.exp(-c * dt);
-      st.angle += st.vel * dt;
+      for (let i = 0; i < this.nodes.length; i++) {
+        const cfg = this.configs[i];
+        const st = this.nodes[i];
+        st.prevAngle = st.angle;
 
-      // Soft physical saturation clamp
-      if (st.angle > 1.35) {
-        st.angle = 1.35;
-        st.vel *= -0.2;
-      } else if (st.angle < -1.35) {
-        st.angle = -1.35;
-        st.vel *= -0.2;
+        const k = (cfg.stiffness * safeStiff) / Math.max(0.45, cfg.length);
+        // Ensure minimum critical damping floor so chains never oscillate wildly
+        const c = Math.max(cfg.damping * safeDamp, 1.05 * Math.sqrt(k) * 0.58);
+        const force = (parentAngle - st.angle) * k + parentAccel * cfg.reaction;
+
+        st.vel += force * h;
+        st.vel *= Math.exp(-c * h);
+        // Velocity cap to guarantee zero frame-to-frame teleporting
+        if (st.vel > 8.5) st.vel = 8.5;
+        else if (st.vel < -8.5) st.vel = -8.5;
+
+        st.angle += st.vel * h;
+
+        // Smooth asymptotic soft boundary (no harsh velocity-reversing bounce wall!)
+        if (Math.abs(st.angle) > 1.15) {
+          const sign = st.angle > 0 ? 1 : -1;
+          st.angle = sign * (1.15 + 0.15 * Math.tanh((Math.abs(st.angle) - 1.15) / 0.15));
+          if (st.vel * sign > 0) st.vel *= 0.45;
+        }
+
+        const segVel = (st.angle - st.prevAngle) / h;
+        parentAccel = 14 * Math.tanh((parentAccel * 0.40 + segVel * 0.72) / 14);
+        parentAngle = st.angle * 0.85 + targetAngle * 0.15;
       }
-
-      // Pass cascading parent motion + lag down to child segment (i + 1)
-      const segVel = (st.angle - st.prevAngle) / Math.max(0.001, dt);
-      parentAccel = parentAccel * 0.45 + segVel * 0.95;
-      parentAngle = st.angle * 0.85 + targetAngle * 0.15;
-
-      out[i] = Math.max(-1.25, Math.min(1.25, st.angle * cfg.scale));
     }
 
-    return out;
+    return this.getOutputs();
   }
 
   public getOutputs(): number[] {
-    return this.nodes.map((n, i) => Math.max(-1.25, Math.min(1.25, n.angle * this.configs[i].scale)));
+    return this.nodes.map((n, i) => 1.15 * Math.tanh((n.angle * this.configs[i].scale) / 1.15));
   }
 }
 

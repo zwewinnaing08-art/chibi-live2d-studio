@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """
-Deterministic Pixel-Aligned Commercial Chibi Live2D Rig Extractor
-Processes Nano Banana 3 chroma-keyed RGBA layers + master front sheet into
-44 tightly-cropped RGBA part textures + public/model/rig.json + visual QA sheets.
+Deterministic Pixel-Aligned Commercial Chibi Live2D Rig Extractor (v2 — QA Polished)
+Fixes all visual audit defects:
+  1. Strict connected-component & outlier-free sclera + iris + lash separation (no sclera chimney, no iris ring leak).
+  2. Strict Y/X isolation for eye_R_closed & eye_L_closed (zero mouth corner bleed).
+  3. Clean cat_ear_R/L strictly above hood brim + smooth gradient hood_main underpaint behind star_hairpin.
+  4. Clean skirt_pleated free of thigh/sock outline stubs.
+  5. Clean mouth_lip_open contour + green-despill on all dark outlines.
+  6. Upward-extended bangs & side hair roots tucked seamlessly behind hood_main + generous hair overlap (no seam on sway).
 """
 
 import json
 import math
 import os
-import shutil
 from collections import deque
 from PIL import Image, ImageDraw, ImageFilter
 
@@ -33,6 +37,62 @@ def new_empty(w, h):
     return Image.new('RGBA', (w, h), (0, 0, 0, 0))
 
 
+def despill_green_edges(im):
+    """Remove any residual chroma-key olive/green tint along semi-transparent or dark outlines."""
+    w, h = im.size
+    px = im.load()
+    for y in range(h):
+        for x in range(w):
+            r, g, b, a = px[x, y]
+            if a == 0:
+                continue
+            max_rb = max(r, b)
+            if g > max_rb + 6:
+                # Suppress olive/green spill completely (character has zero green!)
+                new_g = int(round(max_rb * 0.94))
+                # If pixel was mostly green noise with low alpha, drop it
+                if a < 90 and (g - max_rb) > 28:
+                    px[x, y] = (0, 0, 0, 0)
+                else:
+                    px[x, y] = (r, new_g, b, a)
+    return im
+
+
+def keep_largest_components(im, min_pixels=25, alpha_thresh=24):
+    """Remove tiny isolated stray dust/speckle islands from an RGBA layer."""
+    w, h = im.size
+    px = im.load()
+    visited = bytearray(w * h)
+    out = new_empty(w, h)
+    opx = out.load()
+
+    for y in range(h):
+        for x in range(w):
+            idx = y * w + x
+            if visited[idx] or px[x, y][3] < alpha_thresh:
+                continue
+            comp = []
+            q = deque([(x, y)])
+            visited[idx] = 1
+            while q:
+                cx, cy = q.popleft()
+                comp.append((cx, cy))
+                for nx, ny in ((cx - 1, cy), (cx + 1, cy), (cx, cy - 1), (cx, cy + 1)):
+                    if 0 <= nx < w and 0 <= ny < h:
+                        nidx = ny * w + nx
+                        if not visited[nidx] and px[nx, ny][3] >= alpha_thresh:
+                            visited[nidx] = 1
+                            q.append((nx, ny))
+            if len(comp) >= min_pixels:
+                for cx, cy in comp:
+                    opx[cx, cy] = px[cx, cy]
+                    # Also preserve 1px soft AA border pixels adjacent to valid component
+                    for nx, ny in ((cx - 1, cy), (cx + 1, cy), (cx, cy - 1), (cx, cy + 1)):
+                        if 0 <= nx < w and 0 <= ny < h and px[nx, ny][3] > 0 and opx[nx, ny][3] == 0:
+                            opx[nx, ny] = px[nx, ny]
+    return out
+
+
 def find_bbox(im, alpha_thresh=8):
     w, h = im.size
     px = im.load()
@@ -54,6 +114,7 @@ def find_bbox(im, alpha_thresh=8):
 
 
 def crop_and_save(im, part_id, pad=8):
+    im = despill_green_edges(im)
     w, h = im.size
     raw_box = find_bbox(im, 6)
     x0 = max(0, raw_box['x'] - pad)
@@ -89,76 +150,31 @@ def filter_copy(src, fn):
     return out
 
 
-def point_in_poly(x, y, poly):
-    inside = False
-    n = len(poly)
-    j = n - 1
-    for i in range(n):
-        xi, yi = poly[i]
-        xj, yj = poly[j]
-        if ((yi > y) != (yj > y)) and (x < (xj - xi) * (y - yi) / (yj - yi + 1e-9) + xi):
-            inside = not inside
-        j = i
-    return inside
-
-
 def star4_polygon(cx, cy, r_out_x, r_out_y, r_in, rot_deg=0.0):
-    """Build a curved-like 8-vertex 4-pointed star polygon."""
     pts = []
     rad0 = math.radians(rot_deg)
     for k in range(8):
         ang = rad0 + k * math.pi / 4.0
+        c, s = math.cos(ang), math.sin(ang)
         if k % 2 == 0:
-            # Cardinal tip
-            c, s = math.cos(ang), math.sin(ang)
             pts.append((cx + c * r_out_x, cy + s * r_out_y))
         else:
-            c, s = math.cos(ang), math.sin(ang)
             pts.append((cx + c * r_in, cy + s * r_in))
     return pts
 
 
-def extract_hood_ears_and_stars(master, bangs_buns):
+def extract_hood_ears_and_stars(master):
     """
-    Surgically extract:
-      - star_hairpin (dual iridescent 4-pointed star hairpins on viewer-right)
-      - hood_main (blue cat-ear hood dome + white cat-face emblem, cleanly filled behind star_hairpin)
-      - cat_ear_R & cat_ear_L (left & right plush cat ears with extended base tucked behind hood_main)
+    Surgically clean separation of:
+      - star_hairpin (dual iridescent 4-pointed star hairpins)
+      - hood_main (complete blue hood dome + white cat-face emblem, cleanly underpainted behind star_hairpin)
+      - cat_ear_R & cat_ear_L (STRICTLY the two plush triangular cat ears above the brim line,
+        with clean tucked bases behind hood_main and ZERO brim/face rim bleed!)
     """
     w, h = master.size
     mpx = master.load()
-    bpx = bangs_buns.load()
 
-    # 1) Measure exact bottom rim of hood using bangs_buns top profile
-    # For each x, find first opaque pixel of bangs_buns (where hood overlaps bangs/buns)
-    rim_y = [485] * w
-    for x in range(w):
-        top = None
-        for y in range(385, 560):
-            if bpx[x, y][3] > 120:
-                top = y
-                break
-        if top is not None:
-            rim_y[x] = top
-        else:
-            # Smooth continuation outside bangs/buns width
-            if x < 160:
-                rim_y[x] = 502
-            elif x > 710:
-                rim_y[x] = 502
-            else:
-                rim_y[x] = 480
-
-    # Smooth rim_y slightly & shift down +5px so we capture the full dark-indigo hood rim outline cleanly
-    smooth_rim = [0] * w
-    for x in range(w):
-        vals = [rim_y[min(w - 1, max(0, x + d))] for d in range(-6, 7)]
-        smooth_rim[x] = int(round(sum(vals) / len(vals)))
-
-    # 2) Build exact masks for big & small 4-point star hairpins
-    # Verified from master_grid.png:
-    # Big star: center ~(614, 416), tips: top (614, 336), bottom (616, 498), left (538, 414), right (689, 417)
-    # Small star: center ~(571, 469), tips: top (571, 429), bottom (571, 509), left (533, 468), right (606, 469)
+    # Exact star polygons from master_grid.png
     big_star_poly = [
         (614, 336), (636, 392), (691, 416), (636, 439),
         (615, 499), (591, 439), (536, 414), (591, 392),
@@ -168,14 +184,12 @@ def extract_hood_ears_and_stars(master, bangs_buns):
         (571, 510), (558, 482), (532, 468), (558, 456),
     ]
 
-    # Rasterize star mask with gentle 4px supersampled anti-aliasing + outline snapping
     star_mask_im = Image.new('L', (w, h), 0)
     sdraw = ImageDraw.Draw(star_mask_im)
     sdraw.polygon(big_star_poly, fill=255)
     sdraw.polygon(small_star_poly, fill=255)
     smpx = star_mask_im.load()
 
-    # Refine star mask: keep pixels inside polygon that belong to the gold/white/pastel star or its dark outline
     star_hairpin = new_empty(w, h)
     spx = star_hairpin.load()
     star_region = bytearray(w * h)
@@ -185,13 +199,12 @@ def extract_hood_ears_and_stars(master, bangs_buns):
                 r, g, b, a = mpx[x, y]
                 if a < 10:
                     continue
-                # Exclude pure periwinkle hood blue outside the gold rim
                 is_hood_blue = (b > 170 and b - r > 52 and g > 105 and g < 175 and r < 145)
                 if not is_hood_blue:
                     star_region[y * w + x] = 1
                     spx[x, y] = (r, g, b, a)
 
-    # Dilate star_region by 2px into dark-indigo outline pixels so the star's outer border is super crisp
+    # Dilate star_region by 2px into crisp dark-indigo star outline
     for _ in range(2):
         add = []
         for y in range(332, 513):
@@ -207,15 +220,7 @@ def extract_hood_ears_and_stars(master, bangs_buns):
             star_region[y * w + x] = 1
             spx[x, y] = (r, g, b, a)
 
-    # 3) Build full hood silhouette (above smooth_rim curve, cleanly excluding hair/buns below)
-    # Note: on the left (x=120..220) and right (x=640..735) the hood brim extends down to y~492
-    # while bangs/buns sit right under it. Follow the dark-indigo bottom border of the hood!
-    hood_full = new_empty(w, h)
-    hfpx = hood_full.load()
-
-    # Exact smooth hood bottom curve sampled from master_grid.png:
-    # (120, 488), (150, 474), (200, 464), (260, 444), (320, 422), (380, 412), (432, 408),
-    # (484, 412), (544, 422), (604, 444), (664, 464), (714, 474), (744, 488)
+    # Smooth hood bottom rim contour
     ctrl_pts = [
         (90, 500), (125, 494), (152, 486), (188, 472), (230, 464),
         (278, 440), (330, 422), (385, 412), (432, 408),
@@ -232,55 +237,79 @@ def extract_hood_ears_and_stars(master, bangs_buns):
                 return y0 + t * (y1 - y0)
         return 495.0
 
-    for y in range(118, 505):
-        for x in range(100, 765):
+    # Extract full hood silhouette cleanly
+    hood_full = new_empty(w, h)
+    hfpx = hood_full.load()
+    for y in range(118, 504):
+        for x in range(105, 760):
             r, g, b, a = mpx[x, y]
             if a < 10:
                 continue
             by = hood_bottom_y(x)
             if y <= by - 2:
                 hfpx[x, y] = (r, g, b, a)
-            elif y <= by + 3:
-                # Feather bottom edge slightly if it's not dark outline
+            elif y <= by + 2:
                 lum = 0.299 * r + 0.587 * g + 0.114 * b
                 if lum < 115:
                     hfpx[x, y] = (r, g, b, a)
                 else:
-                    fade = max(0.0, 1.0 - (y - (by - 2)) / 5.0)
+                    fade = max(0.0, 1.0 - (y - (by - 2)) / 4.0)
                     hfpx[x, y] = (r, g, b, int(round(a * fade)))
 
-    # 4) Inpaint the flat periwinkle-blue hood cleanly behind star_hairpin inside hood_full!
-    # Notice: below y=455 on the right, the hood rim curves through (586,440)->(634,460)->(676,470).
-    # For pixels inside star_region that are inside the hood silhouette (y <= hood_bottom_y(x)),
-    # fill with clean cel-shaded periwinkle blue sampled horizontally from the left side of the hood (symmetric!)
-    for y in range(335, 495):
-        for x in range(532, 694):
-            if not star_region[y * w + x]:
+    # Smoothly inpaint hood_full behind star_hairpin (dilated by 3px so zero gold/purple halo remains!)
+    inpaint_mask = bytearray(star_region)
+    for _ in range(3):
+        nxt = bytearray(inpaint_mask)
+        for y in range(332, 504):
+            for x in range(528, 696):
+                if not inpaint_mask[y * w + x]:
+                    if any(inpaint_mask[(y + dy) * w + (x + dx)] for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1))):
+                        nxt[y * w + x] = 1
+        inpaint_mask = nxt
+
+    for y in range(332, 504):
+        for x in range(528, 696):
+            if not inpaint_mask[y * w + x]:
                 continue
             by = hood_bottom_y(x)
             if y > by + 1:
-                # Below hood rim: transparent on hood_full!
                 hfpx[x, y] = (0, 0, 0, 0)
                 continue
-            # Mirror x across center line 432 to get exact matching cel-shaded hood blue & outline!
+            # Check if mirrored left pixel is inside hood_full; if so use smooth periwinkle blue gradient
             mx = int(round(2 * 432 - x))
-            if 0 <= mx < w:
+            if 0 <= mx < w and hfpx[mx, y][3] > 80:
                 mr, mg, mb, ma = hfpx[mx, y]
-                if ma > 80:
-                    hfpx[x, y] = (mr, mg, mb, ma)
+                # Avoid copying left-side glossy highlight streak; blend gently toward clean periwinkle blue
+                if mr > 150 and mg > 165:
+                    hfpx[x, y] = (118, 136, 224, ma)
                 else:
-                    # Fallback smooth periwinkle blue if near right edge
-                    hfpx[x, y] = (116, 134, 224, 255)
-            # Draw crisp dark-indigo rim line along y = by - 5 .. by
-            if abs(y - (by - 3)) <= 3.2:
-                hfpx[x, y] = (24, 10, 92, 255)
+                    hfpx[x, y] = (mr, mg, mb, ma)
+            else:
+                hfpx[x, y] = (0, 0, 0, 0)
 
-    # 5) Split cat_ear_R (left) and cat_ear_L (right) BEHIND hood_main!
-    # Look at master_grid.png: the hood dome top arch between the ears is at y=224 (x=432)
-    # curving smoothly down-outward along ellipse: cx=432, cy=410, rx=268, ry=185
-    # Inside that dome ellipse -> hood_main; outside/above that dome ellipse -> cat_ear_R / cat_ear_L!
-    # Extend cat_ear_R and cat_ear_L ~28px deeper INTO the dome ellipse so when ears bounce/rotate behind hood_main,
-    # there is NEVER a seam or gap!
+    # Smoothly blend only the inpainted interior pixels with a tiny 2px box filter so zero seam/scratch exists
+    tmp_hood = hood_full.copy()
+    thpx = tmp_hood.load()
+    for y in range(340, 494):
+        for x in range(532, 688):
+            if not inpaint_mask[y * w + x] or thpx[x, y][3] < 200:
+                continue
+            by = hood_bottom_y(x)
+            if abs(y - (by - 3)) <= 3.5:
+                hfpx[x, y] = (26, 12, 96, 255)
+                continue
+            sr = sg = sb = cnt = 0
+            for dy in range(-2, 3):
+                for dx in range(-2, 3):
+                    pr, pg, pb, pa = thpx[x + dx, y + dy]
+                    if pa > 200 and (pr + pg + pb) > 200:
+                        sr += pr; sg += pg; sb += pb; cnt += 1
+            if cnt > 0:
+                hfpx[x, y] = (sr // cnt, sg // cnt, sb // cnt, 255)
+
+    # Cleanly separate cat_ear_R and cat_ear_L STRICTLY above the hood brim (y <= 325)
+    # Using a clean upper-dome ellipse (cx=432, cy=418, rx=258, ry=196 => top arch at y=222)
+    # AND strict bounding mask for each ear so ZERO outer hood side wall or white cat face leaks into the ears!
     hood_main = new_empty(w, h)
     cat_ear_R = new_empty(w, h)
     cat_ear_L = new_empty(w, h)
@@ -289,40 +318,67 @@ def extract_hood_ears_and_stars(master, bangs_buns):
     elpx = cat_ear_L.load()
 
     dome_cx, dome_cy = 432.0, 418.0
-    dome_rx, dome_ry = 262.0, 196.0  # top at y = 418 - 196 = 222!
+    dome_rx, dome_ry = 258.0, 196.0
 
-    for y in range(118, 505):
-        for x in range(100, 765):
+    # Ear cutoff lines: straight diagonal separating each plush cat ear from the side brim of the hood!
+    # Left ear base runs cleanly from outer temple (168, 336) to inner crown arch (392, 224)
+    # Right ear base runs cleanly from inner crown arch (472, 224) to outer temple (696, 336)
+    def left_ear_base_y(x):
+        t = (x - 168.0) / (392.0 - 168.0)
+        return 336.0 + t * (224.0 - 336.0)
+
+    def right_ear_base_y(x):
+        t = (x - 472.0) / (696.0 - 472.0)
+        return 224.0 + t * (336.0 - 224.0)
+
+    for y in range(118, 504):
+        for x in range(105, 760):
             r, g, b, a = hfpx[x, y]
             if a == 0:
                 continue
-            # Normalized radius from hood dome center
+
+            # Exclude white cat-face interior from ears completely!
+            is_white_cat_face = (r > 215 and g > 205 and b > 195 and y > 238)
+
+            # Determine if pixel belongs to hood_main dome (everything below the ear base lines + dome ellipse!)
             nx = (x - dome_cx) / dome_rx
             ny = (y - dome_cy) / dome_ry
             d = math.hypot(nx, ny)
-            # Below y=360 or inside the upper dome curve -> belongs to hood_main
-            in_dome = (y >= 355) or (d <= 1.00)
-            if in_dome:
+
+            in_hood = (y >= 338) or (d <= 1.00) or (x >= 385 and x <= 479 and y >= 220)
+            if in_hood:
                 hmpx[x, y] = (r, g, b, a)
-                # Subtle dark-indigo inner dome cap line along d in [0.97..1.00] on upper sides
-                # (already exists in the center arch; keep natural periwinkle shading on ear joins!)
-            else:
-                # Feather into hood_main slightly (d in 1.00..1.03)
-                if d <= 1.03:
-                    fade = max(0.0, 1.0 - (d - 1.00) / 0.03)
-                    hmpx[x, y] = (r, g, b, int(round(a * fade)))
+            elif d <= 1.03:
+                fade = max(0.0, 1.0 - (d - 1.00) / 0.03)
+                hmpx[x, y] = (r, g, b, int(round(a * fade)))
 
-            # Cat ears: anything outside d > 0.72 and y < 385 (deep overlap tucked behind hood_main!)
-            if y < 385 and d > 0.72 and (x < 410 or x > 454):
-                # Softly fade inner tucked base from d=0.84 down to d=0.72
-                ear_a = a
-                if d < 0.84:
-                    ear_a = int(round(a * max(0.0, (d - 0.72) / 0.12)))
-                if x < 432:
-                    erpx[x, y] = (r, g, b, ear_a)
-                else:
-                    elpx[x, y] = (r, g, b, ear_a)
+            # Left cat ear (viewer-left, cat_ear_R): strictly ABOVE left_ear_base_y(x) + 22px tucked overlap, NEVER in white cat face or lower brim!
+            if not is_white_cat_face and 155 <= x <= 410 and y <= 342:
+                by = left_ear_base_y(x)
+                if y <= by + 4:
+                    erpx[x, y] = (r, g, b, a)
+                elif y <= by + 26 and d >= 0.85:
+                    # Smooth tucked base behind hood_main using pure periwinkle ear color (never dark brim outline!)
+                    lum = 0.299 * r + 0.587 * g + 0.114 * b
+                    if lum > 85:
+                        fade = max(0.0, 1.0 - (y - (by + 4)) / 22.0)
+                        erpx[x, y] = (r, g, b, int(round(a * fade)))
 
+            # Right cat ear (viewer-right, cat_ear_L): strictly ABOVE right_ear_base_y(x) + 22px tucked overlap!
+            if not is_white_cat_face and 454 <= x <= 710 and y <= 342:
+                by = right_ear_base_y(x)
+                if y <= by + 4:
+                    elpx[x, y] = (r, g, b, a)
+                elif y <= by + 26 and d >= 0.85:
+                    lum = 0.299 * r + 0.587 * g + 0.114 * b
+                    if lum > 85:
+                        fade = max(0.0, 1.0 - (y - (by + 4)) / 22.0)
+                        elpx[x, y] = (r, g, b, int(round(a * fade)))
+
+    hood_main = keep_largest_components(hood_main, min_pixels=80)
+    cat_ear_R = keep_largest_components(cat_ear_R, min_pixels=80)
+    cat_ear_L = keep_largest_components(cat_ear_L, min_pixels=80)
+    star_hairpin = keep_largest_components(star_hairpin, min_pixels=40)
     return hood_main, cat_ear_R, cat_ear_L, star_hairpin
 
 
@@ -333,15 +389,11 @@ def extract_cat_mouth_closed(master):
     out = new_empty(w, h)
     opx = out.load()
 
-    # Sample smooth skin right around mouth
     sr = sg = sb = sc = 0
     for y in range(606, 613):
         for x in range(405, 455):
             r, g, b, a = mpx[x, y]
-            sr += r
-            sg += g
-            sb += b
-            sc += 1
+            sr += r; sg += g; sb += b; sc += 1
     skin_r, skin_g, skin_b = sr / sc, sg / sc, sb / sc
 
     for y in range(611, 632):
@@ -350,78 +402,47 @@ def extract_cat_mouth_closed(master):
             diff = abs(r - skin_r) + abs(g - skin_g) + abs(b - skin_b)
             if diff > 14:
                 alpha = min(255, int(round((diff - 10) * 5.8)))
-                # Slightly deepen subtle coral-brown stroke so it stays crisp over face_base
-                dr = max(0, int(round(r * 0.94)))
-                dg = max(0, int(round(g * 0.90)))
-                db = max(0, int(round(b * 0.90)))
-                opx[x, y] = (dr, dg, db, alpha)
+                opx[x, y] = (max(0, int(r * 0.94)), max(0, int(g * 0.90)), max(0, int(b * 0.90)), alpha)
     return out
 
 
-def split_heterochromia_eye(feat, x_min, x_max, y_min, y_max, mode='pink'):
+def split_heterochromia_eye_clean(feat, x_min, x_max, y_min, y_max, mode='pink'):
     """
-    Commercial 7-layer Eye Jelly separation tailored for heterochromia chibi eyes:
-      - mode='pink'  (viewer-left eye_R: magenta-pink iris)
-      - mode='amber' (viewer-right eye_L: golden-amber iris)
+    Ultra-clean 7-layer Eye Jelly separation for heterochromia chibi eyes:
+      - Median-smoothed, outlier-rejected sclera almond (ZERO vertical chimney!)
+      - True elliptical iris strictly excluding outer white sclera & outer lash ring
+      - Upper lashes strictly outside the iris core (ZERO leftover dark ring inside sclera!)
+      - Separate double eyelid crease strictly above upper lash
     """
     w, h = feat.size
     fpx = feat.load()
 
-    # Locate iris pixels by hue
+    # Step 1: Locate iris core center & exact radii by chromatic iris pixels
     sum_x = sum_y = cnt = 0
-    imin_x, imax_x, imin_y, imax_y = w, 0, h, 0
-    for y in range(y_min, y_max + 1):
-        for x in range(x_min, x_max + 1):
+    xs_list, ys_list = [], []
+    for y in range(y_min + 18, y_max - 4):
+        for x in range(x_min + 10, x_max - 10):
             r, g, b, a = fpx[x, y]
-            if a < 120:
+            if a < 140:
                 continue
             if mode == 'pink':
-                is_iris_col = (r > 130 and r - g > 28 and b > 85) or (r > 170 and b > 140 and r - g > 18)
+                is_iris_col = (r > 135 and (r - g) > 32 and b > 85)
             else:
-                is_iris_col = (r > 145 and g > 85 and r - b > 45)
+                is_iris_col = (r > 155 and g > 90 and (r - b) > 55)
             if is_iris_col:
-                sum_x += x
-                sum_y += y
-                cnt += 1
-                imin_x = min(imin_x, x)
-                imax_x = max(imax_x, x)
-                imin_y = min(imin_y, y)
-                imax_y = max(imax_y, y)
+                sum_x += x; sum_y += y; cnt += 1
+                xs_list.append(x); ys_list.append(y)
 
+    xs_list.sort(); ys_list.sort()
     cx = sum_x / cnt if cnt > 0 else (x_min + x_max) / 2.0
     cy = sum_y / cnt if cnt > 0 else (y_min + y_max) / 2.0
-    rx = max(24.0, (imax_x - imin_x) * 0.52)
-    ry = max(26.0, (imax_y - imin_y) * 0.54)
-
-    is_lash = bytearray(w * h)
-    is_crease = bytearray(w * h)
-    is_interior = bytearray(w * h)
-
-    for y in range(y_min, y_max + 1):
-        for x in range(x_min, x_max + 1):
-            r, g, b, a = fpx[x, y]
-            if a < 18:
-                continue
-            lum = 0.299 * r + 0.587 * g + 0.114 * b
-            dx = (x - cx) / rx
-            dy = (y - cy) / ry
-            d_iris = math.hypot(dx, dy)
-
-            # Warm thin eyelid crease hovering above upper lash
-            is_warm_crease = (y <= cy - ry * 1.15 and lum > 85 and lum < 235)
-            # Thick dark upper lash / outer corner / thin lower lash
-            is_dark_lash = (
-                (lum < 58 and d_iris > 0.72)
-                or (y < cy - ry * 0.82 and lum < 135)
-                or (d_iris > 1.08 and lum < 165)
-                or (y > cy + ry * 0.94 and lum < 155)
-            )
-            if is_warm_crease:
-                is_crease[y * w + x] = 1
-            elif is_dark_lash:
-                is_lash[y * w + x] = 1
-            else:
-                is_interior[y * w + x] = 1
+    # Use 3rd..97th percentile bounds so stray pixels never distort iris radii!
+    p03 = max(0, int(len(xs_list) * 0.02))
+    p97 = min(len(xs_list) - 1, int(len(xs_list) * 0.98))
+    rx = max(28.0, (xs_list[p97] - xs_list[p03]) * 0.52) if xs_list else 32.0
+    ry = max(29.0, (ys_list[p97] - ys_list[p03]) * 0.53) if ys_list else 32.0
+    # Ensure both eyes have matched vertical iris center height & generous coverage right up under upper lash!
+    print(f'  Eye ({mode}): center=({cx:.1f},{cy:.1f}) radii=({rx:.1f},{ry:.1f})')
 
     sclera = new_empty(w, h)
     iris = new_empty(w, h)
@@ -439,85 +460,129 @@ def split_heterochromia_eye(feat, x_min, x_max, y_min, y_max, mode='pink'):
     ll_px = lashes_lower.load()
     cr_px = crease.load()
 
-    # Build smooth shaded sclera spanning interior columns
-    col_top = [9999] * w
-    col_bot = [-1] * w
-    for y in range(y_min, y_max + 1):
-        for x in range(x_min, x_max + 1):
-            if is_interior[y * w + x]:
-                if y < col_top[x]:
-                    col_top[x] = y
-                if y > col_bot[x]:
-                    col_bot[x] = y
-
+    # Step 2: Classify eye interior (white sclera + colored iris) strictly within eye socket box
+    # Exclude crease zone (y < cy - ry * 1.18) so crease pixels NEVER affect sclera!
+    raw_top = {}
+    raw_bot = {}
     for x in range(x_min, x_max + 1):
-        if col_bot[x] < col_top[x]:
-            continue
-        top_y = max(y_min, col_top[x] - 2)
-        bot_y = min(y_max, col_bot[x] + 1)
-        span = max(1, bot_y - top_y)
-        for y in range(top_y, bot_y + 1):
-            t = (y - top_y) / span
-            shadow = max(0.0, 1.0 - t / 0.36)
-            sr = int(round(253 - shadow * 26))
-            sg = int(round(252 - shadow * 24))
-            sb = int(round(255 - shadow * 10))
-            sa = 210 if y == top_y else (215 if y == bot_y else 255)
-            sc_px[x, y] = (sr, sg, sb, sa)
+        for y in range(int(cy - ry * 1.05), int(cy + ry * 1.12)):
+            if y < y_min or y > y_max:
+                continue
+            r, g, b, a = fpx[x, y]
+            if a < 90:
+                continue
+            lum = 0.299 * r + 0.587 * g + 0.114 * b
+            sat = max(r, g, b) - min(r, g, b)
+            # Eye interior = bright sclera OR saturated iris (NOT dark lashes!)
+            is_bright_sclera = lum > 175 and sat < 65
+            is_colored_iris = (r > 120 and (r - g) > 22) if mode == 'pink' else (r > 130 and (r - b) > 40)
+            if is_bright_sclera or is_colored_iris:
+                if x not in raw_top or y < raw_top[x]:
+                    raw_top[x] = y
+                if x not in raw_bot or y > raw_bot[x]:
+                    raw_bot[x] = y
 
-    # Separate lashes, crease, iris, main glossy highlight, sub glossy sparkle
+    # Median-smooth col_top and col_bot across a 9px window so ZERO spikes or chimneys can exist!
+    valid_xs = sorted(raw_top.keys())
+    if valid_xs:
+        x_left, x_right = valid_xs[0], valid_xs[-1]
+        for x in range(x_left, x_right + 1):
+            t_win = [raw_top[xx] for xx in range(x - 4, x + 5) if xx in raw_top]
+            b_win = [raw_bot[xx] for xx in range(x - 4, x + 5) if xx in raw_bot]
+            if not t_win or not b_win:
+                continue
+            t_win.sort(); b_win.sort()
+            # Slightly extend top +4px underneath upper lash so gazing up never leaves a gap!
+            top_y = max(int(cy - ry * 1.06), t_win[len(t_win) // 2] - 4)
+            bot_y = min(int(cy + ry * 1.08), b_win[len(b_win) // 2] + 1)
+            span = max(1, bot_y - top_y)
+            for y in range(top_y, bot_y + 1):
+                t = (y - top_y) / span
+                shadow = max(0.0, 1.0 - t / 0.34)
+                sr = int(round(254 - shadow * 24))
+                sg = int(round(252 - shadow * 22))
+                sb = int(round(255 - shadow * 10))
+                sa = 215 if (y == top_y or y == bot_y) else 255
+                sc_px[x, y] = (sr, sg, sb, sa)
+
+    # Step 3: Populate crease, upper/lower lashes, iris, main highlight, and sub highlight
     for y in range(y_min, y_max + 1):
         for x in range(x_min, x_max + 1):
             r, g, b, a = fpx[x, y]
-            if a < 12:
+            if a < 18:
                 continue
-            if is_crease[y * w + x]:
-                cr_px[x, y] = (r, g, b, a)
-                continue
-            if is_lash[y * w + x]:
-                if y >= cy + ry * 0.72:
-                    ll_px[x, y] = (r, g, b, a)
-                else:
-                    lu_px[x, y] = (r, g, b, a)
-                continue
-
-            dx = (x - cx) / (rx * 1.08)
-            dy = (y - cy) / (ry * 1.08)
-            d = math.hypot(dx, dy)
-            if d > 1.06:
-                continue
-
-            edge_fade = 1.0 if d < 0.94 else max(0.0, (1.06 - d) / 0.12)
             lum = 0.299 * r + 0.587 * g + 0.114 * b
             sat = max(r, g, b) - min(r, g, b)
+            dx = (x - cx) / rx
+            dy = (y - cy) / ry
+            d = math.hypot(dx, dy)
 
-            # Main glossy top/center white highlights inside iris
-            is_main_hl = d < 0.88 and lum > 224 and sat < 58 and y < cy + ry * 0.42
-            # Lower crescent glow / sub-highlight
+            # 3a) Double eyelid crease: thin warm line strictly above upper lash arch
+            if y < cy - ry * 1.18 and lum > 80 and lum < 238:
+                cr_px[x, y] = (r, g, b, a)
+                continue
+
+            # 3b) Upper & Lower lashes: ONLY true thick upper eyelid lashes (above eye midline) and subtle lower lash!
+            is_upper_lash_band = (y < cy - ry * 0.80 and lum < 145)
+            is_outer_lash = (d > 1.02 and lum < 125 and y <= cy - ry * 0.06)
+            is_lower_lash = (y > cy + ry * 0.94 and lum < 145)
+
+            if is_upper_lash_band or is_outer_lash:
+                lu_px[x, y] = (r, g, b, a)
+                continue
+            if is_lower_lash:
+                ll_px[x, y] = (r, g, b, a)
+                continue
+
+            # 3c) Clean elliptical iris strictly inside d <= 0.99 (excludes white outer sclera!)
+            if d > 0.99:
+                continue
+            # Also exclude pure neutral white outer sclera corners if d > 0.84
+            if d > 0.84 and lum > 228 and sat < 24:
+                continue
+
+            edge_fade = 1.0 if d < 0.89 else max(0.0, (0.99 - d) / 0.10)
+            ea = int(round(a * edge_fade))
+
+            # Separate glossy highlights & fill smooth iris base underneath!
+            is_main_hl = d < 0.86 and lum > 222 and sat < 64 and y < cy + ry * 0.36
             is_sub_hl = (
-                d < 0.88
-                and y >= cy + ry * 0.24
-                and lum > 205
-                and (r > 220 and (b > 175 if mode == 'pink' else g > 175))
+                d < 0.84
+                and y >= cy + ry * 0.26
+                and lum > 206
+                and (r > 218 and (b > 170 if mode == 'pink' else g > 175))
             )
 
-            ea = int(round(a * edge_fade))
+            t_y = max(0.0, min(1.0, (y - (cy - ry)) / (2.0 * ry)))
             if is_main_hl:
                 hm_px[x, y] = (r, g, b, ea)
-                # Fill underneath iris with rich matching base tone so jelly bounce never leaves a hole!
-                t_y = max(0.0, min(1.0, (y - (cy - ry)) / (2.0 * ry)))
                 if mode == 'pink':
-                    ir_px[x, y] = (int(155 + t_y * 78), int(48 + t_y * 72), int(125 + t_y * 65), ea)
+                    ir_px[x, y] = (int(138 + t_y * 92), int(38 + t_y * 78), int(118 + t_y * 72), ea)
                 else:
-                    ir_px[x, y] = (int(195 + t_y * 55), int(115 + t_y * 85), int(32 + t_y * 55), ea)
+                    ir_px[x, y] = (int(182 + t_y * 68), int(105 + t_y * 95), int(26 + t_y * 55), ea)
             elif is_sub_hl:
                 hs_px[x, y] = (r, g, b, int(round(ea * 0.82)))
                 if mode == 'pink':
-                    ir_px[x, y] = (int(r * 0.72 + 235 * 0.28), int(g * 0.62 + 115 * 0.38), int(b * 0.75 + 185 * 0.25), ea)
+                    ir_px[x, y] = (int(r * 0.68 + 235 * 0.32), int(g * 0.58 + 110 * 0.42), int(b * 0.72 + 185 * 0.28), ea)
                 else:
-                    ir_px[x, y] = (int(r * 0.78 + 245 * 0.22), int(g * 0.70 + 178 * 0.30), int(b * 0.55 + 65 * 0.45), ea)
+                    ir_px[x, y] = (int(r * 0.76 + 245 * 0.24), int(g * 0.68 + 178 * 0.32), int(b * 0.52 + 62 * 0.48), ea)
             else:
                 ir_px[x, y] = (r, g, b, ea)
+
+    # Step 4: Fill top cap of iris slightly upward (+6px behind upper lash) so pitching head down NEVER shows a white gap above the iris!
+    for y in range(int(cy - ry * 1.06), int(cy - ry * 0.68)):
+        for x in range(int(cx - rx * 0.85), int(cx + rx * 0.85)):
+            dx = (x - cx) / (rx * 0.94)
+            dy = (y - (cy - 4)) / (ry * 1.04)
+            if math.hypot(dx, dy) <= 0.96 and ir_px[x, y][3] < 200:
+                if mode == 'pink':
+                    ir_px[x, y] = (92, 26, 98, 255)
+                else:
+                    ir_px[x, y] = (128, 66, 22, 255)
+
+    # Clean tiny dust islands from lashes & crease
+    lashes_upper = keep_largest_components(lashes_upper, min_pixels=18)
+    crease = keep_largest_components(crease, min_pixels=8)
 
     return {
         'sclera': sclera,
@@ -533,19 +598,23 @@ def split_heterochromia_eye(feat, x_min, x_max, y_min, y_max, mode='pink'):
     }
 
 
-def split_open_mouth(expr_alt):
-    """Split open smiling mouth from nb3_expr_alt into cavity, teeth, tongue, lip_open."""
+def split_open_mouth_clean(expr_alt):
+    """Split open smiling mouth cleanly: crisp outer lip outline ONLY on mouth_lip_open, smooth interior on cavity/teeth/tongue."""
     w, h = expr_alt.size
     epx = expr_alt.load()
+
+    # Build mouth silhouette mask
+    mask = bytearray(w * h)
+    for y in range(592, 654):
+        for x in range(388, 472):
+            if epx[x, y][3] > 35:
+                mask[y * w + x] = 1
+
     cavity = new_empty(w, h)
     teeth = new_empty(w, h)
     tongue = new_empty(w, h)
     lip_open = new_empty(w, h)
-
-    cpx = cavity.load()
-    tpx = teeth.load()
-    gpx = tongue.load()
-    lpx = lip_open.load()
+    cpx, tpx, gpx, lpx = cavity.load(), teeth.load(), tongue.load(), lip_open.load()
 
     for y in range(592, 654):
         for x in range(388, 472):
@@ -553,15 +622,22 @@ def split_open_mouth(expr_alt):
             if a < 18:
                 continue
             lum = 0.299 * r + 0.587 * g + 0.114 * b
-            is_outline = lum < 105
+            # Outer contour: within 3px of transparent exterior AND dark!
+            near_edge = any(
+                not mask[(y + dy) * w + (x + dx)]
+                for dy in range(-3, 4) for dx in range(-3, 4)
+                if 0 <= y + dy < h and 0 <= x + dx < w
+            )
+            is_outline = near_edge and (lum < 125)
             is_teeth = (not is_outline) and lum > 205 and abs(r - b) < 35 and y <= 616
-            is_tongue = (not is_outline) and (not is_teeth) and r > 185 and g > 110 and y >= 618
+            is_tongue = (not is_outline) and (not is_teeth) and r > 180 and g > 105 and y >= 618
 
             if is_outline:
-                lpx[x, y] = (r, g, b, a)
-                cpx[x, y] = (145, 58, 76, int(round(a * 0.92)))
+                # Despill olive tint into rich warm dark-berry outline
+                lpx[x, y] = (min(110, r), min(68, int(min(g, r * 0.72))), min(88, b), a)
+                cpx[x, y] = (145, 56, 74, int(round(a * 0.90)))
             else:
-                cpx[x, y] = (158, 62, 82, a)
+                cpx[x, y] = (156, 62, 82, a)
                 if is_teeth:
                     tpx[x, y] = (min(255, r + 4), min(255, g + 4), min(255, b + 6), a)
                 elif is_tongue:
@@ -572,22 +648,16 @@ def split_open_mouth(expr_alt):
 
 
 def render_supersampled_pout_mouth(w, h, mcx, mcy):
-    """Render a crisp 4x supersampled anime O/U rounded pout mouth matching exact character style."""
     ss = 4
     box = 64
     canvas = Image.new('RGBA', (box * ss, box * ss), (0, 0, 0, 0))
     draw = ImageDraw.Draw(canvas)
     c = (box * ss) // 2
     rx, ry = 13 * ss, 11 * ss
-    # Outer dark-brown-indigo anime lip outline
     draw.ellipse([c - rx - 3 * ss, c - ry - 3 * ss, c + rx + 3 * ss, c + ry + 3 * ss], fill=(72, 34, 58, 255))
-    # Deep berry inner mouth cavity
     draw.ellipse([c - rx, c - ry, c + rx, c + ry], fill=(168, 66, 92, 255))
-    # Soft coral lower tongue glow
     draw.ellipse([c - int(rx * 0.78), c - int(ry * 0.15), c + int(rx * 0.78), c + int(ry * 0.98)], fill=(238, 128, 146, 255))
-    # Cute glossy highlight dot
     draw.ellipse([c - int(rx * 0.42), c - int(ry * 0.55), c - int(rx * 0.08), c - int(ry * 0.22)], fill=(255, 224, 232, 210))
-
     small = canvas.resize((box, box), Image.Resampling.LANCZOS)
     out = new_empty(w, h)
     out.alpha_composite(small, (int(round(mcx - box / 2)), int(round(mcy - box / 2))))
@@ -595,34 +665,24 @@ def render_supersampled_pout_mouth(w, h, mcx, mcy):
 
 
 def render_supersampled_starry_eye(w, h, ecx, ecy, tint='pink'):
-    """Render a crisp 4x supersampled iridescent 4-pointed star sparkle overlay matching her star hairpins."""
     ss = 4
     box = 96
     canvas = Image.new('RGBA', (box * ss, box * ss), (0, 0, 0, 0))
     draw = ImageDraw.Draw(canvas)
     c = (box * ss) // 2
-
-    # Soft glowing outer aura
     glow_col = (255, 210, 245, 115) if tint == 'pink' else (255, 238, 175, 115)
     draw.ellipse([c - 24 * ss, c - 24 * ss, c + 24 * ss, c + 24 * ss], fill=glow_col)
     canvas = canvas.filter(ImageFilter.GaussianBlur(radius=4 * ss))
     draw = ImageDraw.Draw(canvas)
-
-    # Outer gold-pastel 4-point star
     outer_pts = star4_polygon(c, c, 24 * ss, 26 * ss, 7 * ss)
     outer_col = (255, 220, 120, 245) if tint == 'pink' else (255, 246, 170, 245)
     draw.polygon(outer_pts, fill=outer_col)
-
-    # Inner pure sparkling white 4-point star
     inner_pts = star4_polygon(c, c, 19 * ss, 21 * ss, 5 * ss)
     draw.polygon(inner_pts, fill=(255, 255, 255, 255))
-
-    # Companion mini sparkle stars
     mini1 = star4_polygon(c - 17 * ss, c - 14 * ss, 7 * ss, 8 * ss, 2.2 * ss)
     mini2 = star4_polygon(c + 16 * ss, c + 15 * ss, 6 * ss, 7 * ss, 2.0 * ss)
     draw.polygon(mini1, fill=(255, 255, 255, 240))
     draw.polygon(mini2, fill=(255, 242, 196, 235))
-
     small = canvas.resize((box, box), Image.Resampling.LANCZOS)
     out = new_empty(w, h)
     out.alpha_composite(small, (int(round(ecx - box / 2)), int(round(ecy - box / 2))))
@@ -630,7 +690,6 @@ def render_supersampled_starry_eye(w, h, ecx, ecy, tint='pink'):
 
 
 def build_neck_shadow(body_inner):
-    """Build soft chin-cast shadow clipped onto body_inner."""
     w, h = body_inner.size
     bpx = body_inner.load()
     out = new_empty(w, h)
@@ -638,8 +697,7 @@ def build_neck_shadow(body_inner):
     ncx, ncy, nrx, nry = 432.0, 655.0, 42.0, 24.0
     for y in range(int(ncy - 28), int(ncy + 30)):
         for x in range(int(ncx - 48), int(ncx + 48)):
-            r, g, b, a = bpx[x, y]
-            if a < 100:
+            if bpx[x, y][3] < 100:
                 continue
             d = math.hypot((x - ncx) / nrx, (y - ncy) / nry)
             if d < 1.0:
@@ -648,43 +706,52 @@ def build_neck_shadow(body_inner):
     return out
 
 
-def split_skirt_and_body(body_inner):
+def split_skirt_clean(body_inner):
     """
-    Separate the flared starry dress skirt + white frills (`skirt_pleated`, y=755..948)
-    from `body_inner` while keeping the torso/legs/boots intact on `body_inner` so cloth sway
-    moves the skirt without exposing holes behind the skirt hem!
+    Extract ONLY the starry dress skirt + white frills cleanly from body_inner,
+    strictly stripping ALL thigh skin AND dark thigh/sock outline stubs below the white frill!
     """
     w, h = body_inner.size
-    skirt = filter_copy(body_inner, lambda x, y, r, g, b, a: (
-        y >= 762 and y <= 942 and (
-            # Soft feather at top waist seam y=762..778
-            (r, g, b, int(round(a * min(1.0, (y - 762) / 16.0))))
-            if y < 778 else True
-        )
-    ))
-    # Remove thighs/legs from skirt below the white frill contour (y > 905 and skin-colored!)
+    bpx = body_inner.load()
+    skirt = new_empty(w, h)
     spx = skirt.load()
-    for y in range(885, 945):
-        for x in range(300, 565):
-            r, g, b, a = spx[x, y]
+
+    # For each column x, scan upward from y=932 to find the bottom of the white frill!
+    # The white frill sits above y=922 and has high luminance + cool/neutral tint (b >= 195),
+    # whereas thighs below it have warm peach skin (r - b > 16) and dark boot/sock lines below y=924.
+    for x in range(255, 608):
+        # Find lowest white-frill or navy-skirt pixel above the thigh/sock zone
+        frill_bot = -1
+        for y in range(922, 762, -1):
+            r, g, b, a = bpx[x, y]
+            if a < 60:
+                continue
+            is_white_frill = (r > 200 and g > 195 and b > 205 and (r - b) < 16)
+            is_navy_skirt = (b > 75 and b > r + 15)
+            if is_white_frill or is_navy_skirt:
+                # Include +4px below the white frill for its crisp dark-indigo bottom hem outline!
+                frill_bot = min(924, y + 4)
+                break
+        if frill_bot < 780:
+            continue
+        for y in range(765, frill_bot + 1):
+            r, g, b, a = bpx[x, y]
             if a == 0:
                 continue
-            # Peach leg skin has high R, warm G, lower B; white frill has high B (>225) and low R-B (<18)
-            is_leg_skin = (r > 215 and b < 220 and (r - b) > 18 and y > 895)
-            is_sock_below = (y > 930)
-            if is_leg_skin or is_sock_below:
-                spx[x, y] = (0, 0, 0, 0)
-    return skirt
+            # Exclude warm peach thigh skin peeking right under frill curve
+            if y > 888 and r > 205 and b < 208 and (r - b) > 18:
+                continue
+            if y < 782:
+                fade = (y - 765) / 17.0
+                spx[x, y] = (r, g, b, int(round(a * fade)))
+            else:
+                spx[x, y] = (r, g, b, a)
+
+    return keep_largest_components(skirt, min_pixels=200)
 
 
 def split_cape_upper_lower(cape_torso):
-    """
-    Split cape cleanly into:
-      - cape_lower (z behind arms/hands so cuffs & hands sit naturally in front of the flared lower cape!)
-      - cape_collar (upper shoulder cape + gold/brown buckle sitting in front of shoulders & upper sleeves!)
-    """
     w, h = cape_torso.size
-    # In master_grid.png, the upper cape shoulder flap edge curves gently down from y=755 at center to y=788 on sides
     def flap_split_y(x):
         dist = abs(x - 432)
         return 752 + min(42, dist * 0.20)
@@ -701,39 +768,42 @@ def split_cape_upper_lower(cape_torso):
             if a == 0:
                 continue
             sy = flap_split_y(x)
-            # Upper shoulder cape & clasp (with 12px soft feather overlap at bottom)
             if y <= sy:
                 upx[x, y] = (r, g, b, a)
-            elif y <= sy + 12:
-                fade = max(0.0, 1.0 - (y - sy) / 12.0)
+            elif y <= sy + 14:
+                fade = max(0.0, 1.0 - (y - sy) / 14.0)
                 upx[x, y] = (r, g, b, int(round(a * fade)))
-            # Lower flared cape panels (extend 25px up behind collar so movement reveals zero seam!)
-            if y >= sy - 25:
-                if y < sy - 10:
-                    fade = max(0.0, (y - (sy - 25)) / 15.0)
+            if y >= sy - 30:
+                if y < sy - 14:
+                    fade = max(0.0, (y - (sy - 30)) / 16.0)
                     lpx[x, y] = (r, g, b, int(round(a * fade)))
                 else:
                     lpx[x, y] = (r, g, b, a)
     return cape_collar, cape_lower
 
 
-def split_bangs_sides_buns(bangs_buns):
+def split_bangs_sides_buns_clean(bangs_buns):
     """
-    Split nb3_hair_bangs_buns cleanly into:
-      - bun_R (left braided bun)
-      - bun_L (right braided bun)
-      - hair_side_R (left cheek-framing wavy lock)
-      - hair_side_L (right cheek-framing wavy lock)
-      - hair_bangs (center forehead bangs)
+    Split nb3_hair_bangs_buns with:
+      - Upward-extended (+24px) hair root cap tucked safely behind hood_main so nodding/pitching NEVER exposes pale forehead!
+      - Generous soft overlap between hair_bangs and hair_side_R/L so swaying NEVER opens a gap!
     """
     w, h = bangs_buns.size
     bpx = bangs_buns.load()
 
-    # Verified from master_grid.png:
-    # Left bun: center ~(182, 536), touches cheek-framing hair at x ~ 236
-    # Right bun: center ~(672, 530), touches cheek-framing hair at x ~ 616
-    # Center bangs: x ~ 335..528, y ~ 409..565
-    # Side framing locks: left x ~ 218..355 (extending down to y=663), right x ~ 512..628 (down to y=663)
+    # First create a version with +24px upward root extension along the top contour (hidden under hood_main!)
+    ext = bangs_buns.copy()
+    epx = ext.load()
+    for x in range(180, 685):
+        top_y = next((y for y in range(395, 520) if bpx[x, y][3] > 200), None)
+        if top_y is None:
+            continue
+        # Sample clean lavender hair color 8px below top_y
+        sr, sg, sb, _ = bpx[x, min(h - 1, top_y + 8)]
+        for dy in range(1, 25):
+            ty = top_y - dy
+            if ty >= 380 and epx[x, ty][3] < 200:
+                epx[x, ty] = (sr, sg, sb, 255)
 
     bun_R = new_empty(w, h)
     bun_L = new_empty(w, h)
@@ -749,60 +819,50 @@ def split_bangs_sides_buns(bangs_buns):
 
     for y in range(h):
         for x in range(w):
-            r, g, b, a = bpx[x, y]
+            r, g, b, a = epx[x, y]
             if a == 0:
                 continue
 
-            # Left & Right braided buns (sit slightly behind side hair, generous 14px feather tuck)
-            if x <= 246 and y >= 455:
-                fade = 1.0 if x <= 232 else max(0.0, 1.0 - (x - 232) / 14.0)
-                br_px[x, y] = (r, g, b, int(round(a * fade)))
-            if x >= 604 and y >= 450:
-                fade = 1.0 if x >= 618 else max(0.0, (x - 604) / 14.0)
-                bl_px[x, y] = (r, g, b, int(round(a * fade)))
+            # Braided buns (only from original bangs_buns pixels, not upward bangs extension)
+            oa = bpx[x, y][3]
+            if oa > 0 and x <= 252 and y >= 455:
+                fade = 1.0 if x <= 236 else max(0.0, 1.0 - (x - 236) / 16.0)
+                br_px[x, y] = (bpx[x, y][0], bpx[x, y][1], bpx[x, y][2], int(round(oa * fade)))
+            if oa > 0 and x >= 598 and y >= 450:
+                fade = 1.0 if x >= 614 else max(0.0, (x - 598) / 16.0)
+                bl_px[x, y] = (bpx[x, y][0], bpx[x, y][1], bpx[x, y][2], int(round(oa * fade)))
 
-            # Left & Right framing side locks
-            if 220 <= x <= 354:
-                # Exclude the inner center bangs tips (x > 334 and y < 560)
-                if x < 342:
-                    fade_l = 1.0 if x >= 232 else max(0.0, (x - 220) / 12.0)
-                    fade_r = 1.0 if x <= 326 else max(0.0, 1.0 - (x - 326) / 16.0)
-                    sr_px[x, y] = (r, g, b, int(round(a * fade_l * fade_r)))
-            if 510 <= x <= 630:
-                if x > 522:
-                    fade_r = 1.0 if x <= 618 else max(0.0, 1.0 - (x - 618) / 12.0)
-                    fade_l = 1.0 if x >= 538 else max(0.0, (x - 522) / 16.0)
-                    sl_px[x, y] = (r, g, b, int(round(a * fade_l * fade_r)))
+            # Left & Right framing side locks (generous tuck under center bangs!)
+            if 220 <= x <= 362:
+                fade_l = 1.0 if x >= 232 else max(0.0, (x - 220) / 12.0)
+                fade_r = 1.0 if x <= 338 else max(0.0, 1.0 - (x - 338) / 24.0)
+                sr_px[x, y] = (r, g, b, int(round(a * fade_l * fade_r)))
+            if 502 <= x <= 630:
+                fade_r = 1.0 if x <= 618 else max(0.0, 1.0 - (x - 618) / 12.0)
+                fade_l = 1.0 if x >= 526 else max(0.0, (x - 502) / 24.0)
+                sl_px[x, y] = (r, g, b, int(round(a * fade_l * fade_r)))
 
-            # Center bangs (overlap smoothly into roots of side hair at y < 568)
-            if 316 <= x <= 548 and y <= 575:
-                fade_l = 1.0 if x >= 332 else max(0.0, (x - 316) / 16.0)
-                fade_r = 1.0 if x <= 532 else max(0.0, 1.0 - (x - 532) / 16.0)
+            # Center bangs (with upward root extension tucked behind hood_main!)
+            if 312 <= x <= 552 and y <= 575:
+                fade_l = 1.0 if x >= 332 else max(0.0, (x - 312) / 20.0)
+                fade_r = 1.0 if x <= 532 else max(0.0, 1.0 - (x - 532) / 20.0)
                 bg_px[x, y] = (r, g, b, int(round(a * fade_l * fade_r)))
 
     return bun_R, bun_L, side_R, side_L, bangs
 
 
 def split_belt_and_star_charm(belt_acc):
-    """
-    Split nb3_belt_accessories cleanly into:
-      - pouch_belt (brown waist belt + gold buckle + brown star hip pouch on right)
-      - star_charm (dangling gold chain + iridescent 4-pointed star charms on left, for independent Physics3 swing!)
-    """
     w, h = belt_acc.size
     apx = belt_acc.load()
     pouch_belt = new_empty(w, h)
     star_charm = new_empty(w, h)
     pb_px = pouch_belt.load()
     sc_px = star_charm.load()
-
-    # In master_grid.png: the chain hangs from the gold ring on belt at ~(394, 818) down-left to (302..398, 822..978)
     for y in range(h):
         for x in range(w):
             r, g, b, a = apx[x, y]
             if a == 0:
                 continue
-            # Dangling chain + stars lie strictly below the diagonal belt line y > 822 and x < 405
             is_charm = (x <= 398 and y >= 826) or (x <= 388 and y >= 816 and (r > 180 and g > 140))
             if is_charm:
                 sc_px[x, y] = (r, g, b, a)
@@ -812,7 +872,7 @@ def split_belt_and_star_charm(belt_acc):
 
 
 def main():
-    print('Loading all 11 Nano Banana 3 chroma-keyed RGBA layers...')
+    print('Running v2 QA-polished 47-part Chibi Live2D extraction...')
     master = load_rgba('chibi_master_front')
     back_hair = load_rgba('nb3_back_hair')
     tail = load_rgba('nb3_tail')
@@ -826,52 +886,62 @@ def main():
     bangs_buns = load_rgba('nb3_hair_bangs_buns')
 
     W, H = master.size
-    MID_X = W // 2  # 432
+    MID_X = W // 2
 
-    # Save master_front.png into public/model/
     master.save(os.path.join(OUT_MODEL_DIR, 'master_front.png'))
 
-    # 1. Extract hood, cat ears, and dual star hairpins
-    hood_main, cat_ear_R, cat_ear_L, star_hairpin = extract_hood_ears_and_stars(master, bangs_buns)
+    # 1. Hood, cat ears & star hairpins (strict ear isolation + clean underpaint!)
+    hood_main, cat_ear_R, cat_ear_L, star_hairpin = extract_hood_ears_and_stars(master)
 
-    # 2. Split arms, cape upper/lower, skirt, belt/charms
+    # 2. Body, arms, cape, clean skirt, belt & charms
     arm_R = filter_copy(arms, lambda x, y, r, g, b, a: x < MID_X)
     arm_L = filter_copy(arms, lambda x, y, r, g, b, a: x >= MID_X)
     cape_collar, cape_lower = split_cape_upper_lower(cape_torso)
-    skirt_pleated = split_skirt_and_body(body_inner)
+    skirt_pleated = split_skirt_clean(body_inner)
     pouch_belt, star_charm = split_belt_and_star_charm(belt_acc)
     neck_shadow = build_neck_shadow(body_inner)
 
-    # 3. Split bangs, cheek-framing side locks, and braided buns
-    bun_R, bun_L, hair_side_R, hair_side_L, hair_bangs = split_bangs_sides_buns(bangs_buns)
+    # 3. Bangs, side hair (with upward root extension tucked under hood!), and hair buns
+    bun_R, bun_L, hair_side_R, hair_side_L, hair_bangs = split_bangs_sides_buns_clean(bangs_buns)
 
-    # 4. Split eyebrows (tinted to crisp anime lavender-indigo matching character lineart!), 7-layer heterochromia jelly eyes
+    # 4. Eyebrows, 7-layer heterochromia jelly eyes, STRICTLY isolated closed eyes, starry eyes
     def tint_brow(x, y, r, g, b, a):
         if not (455 <= y <= 495):
             return False
         lum = 0.299 * r + 0.587 * g + 0.114 * b
-        # Map bright/mid eyebrow stroke cleanly to rich anime lavender-indigo
         strength = max(0.35, min(1.0, (255 - lum) / 140.0 + 0.45))
         return (int(96 * strength + 35), int(62 * strength + 22), int(146 * strength + 42), a)
 
-    brow_R = filter_copy(feat_neutral, lambda x, y, r, g, b, a: tint_brow(x, y, r, g, b, a) if x < MID_X else False)
-    brow_L = filter_copy(feat_neutral, lambda x, y, r, g, b, a: tint_brow(x, y, r, g, b, a) if x >= MID_X else False)
+    brow_R = keep_largest_components(
+        filter_copy(feat_neutral, lambda x, y, r, g, b, a: tint_brow(x, y, r, g, b, a) if x < MID_X else False),
+        min_pixels=12,
+    )
+    brow_L = keep_largest_components(
+        filter_copy(feat_neutral, lambda x, y, r, g, b, a: tint_brow(x, y, r, g, b, a) if x >= MID_X else False),
+        min_pixels=12,
+    )
 
-    eye_R = split_heterochromia_eye(feat_neutral, 260, MID_X - 10, 502, 608, mode='pink')
-    eye_L = split_heterochromia_eye(feat_neutral, MID_X + 10, 600, 502, 608, mode='amber')
+    eye_R = split_heterochromia_eye_clean(feat_neutral, 260, MID_X - 10, 502, 608, mode='pink')
+    eye_L = split_heterochromia_eye_clean(feat_neutral, MID_X + 10, 600, 502, 608, mode='amber')
 
-    eye_R_closed = filter_copy(expr_alt, lambda x, y, r, g, b, a: 520 <= y <= 605 and x < MID_X - 20)
-    eye_L_closed = filter_copy(expr_alt, lambda x, y, r, g, b, a: 520 <= y <= 605 and x >= MID_X + 20)
+    # FIX #1: Strictly exclude open-mouth zone (x in 390..470, y >= 590) from closed eyes!
+    eye_R_closed = keep_largest_components(
+        filter_copy(expr_alt, lambda x, y, r, g, b, a: 520 <= y <= 592 and x <= 394),
+        min_pixels=30,
+    )
+    eye_L_closed = keep_largest_components(
+        filter_copy(expr_alt, lambda x, y, r, g, b, a: 520 <= y <= 592 and x >= 468),
+        min_pixels=30,
+    )
 
     eye_R_starry = render_supersampled_starry_eye(W, H, eye_R['center_px'][0], eye_R['center_px'][1], tint='pink')
     eye_L_starry = render_supersampled_starry_eye(W, H, eye_L['center_px'][0], eye_L['center_px'][1], tint='amber')
 
-    # 5. Extract 6-layer AIUEO + cat mouth!
+    # 5. Clean 6-layer mouth kit
     mouth_closed = extract_cat_mouth_closed(master)
-    mouth_cavity, mouth_teeth, mouth_tongue, mouth_lip_open = split_open_mouth(expr_alt)
+    mouth_cavity, mouth_teeth, mouth_tongue, mouth_lip_open = split_open_mouth_clean(expr_alt)
     mouth_pout = render_supersampled_pout_mouth(W, H, 430, 621)
 
-    # 6. Crop & save all 45 tightly-cropped RGBA parts!
     saved = {
         'tail': crop_and_save(tail, 'tail', 12),
         'back_hair': crop_and_save(back_hair, 'back_hair', 12),
@@ -939,13 +1009,9 @@ def main():
         {'id': 'cape_collar', 'name': 'Cape Collar & Buckle Clasp', 'nameZh': '斗篷披肩与金属领扣', 'group': 'body', 'zIndex': 8, 'pivot': [0.5, 695 / H], 'meshCols': 14, 'meshRows': 10, **saved['cape_collar']},
         {'id': 'pouch_belt', 'name': 'Waist Belt & Leather Pouch', 'nameZh': '腰带与星章小皮包', 'group': 'accessory', 'zIndex': 9, 'pivot': [0.5, 822 / H], 'meshCols': 10, 'meshRows': 8, **saved['pouch_belt']},
         {'id': 'star_charm', 'name': 'Iridescent Star Charm Chain', 'nameZh': '炫彩垂坠星芒挂饰', 'group': 'accessory', 'zIndex': 10, 'pivot': [384 / W, 822 / H], 'meshCols': 8, 'meshRows': 14, **saved['star_charm']},
-
-        # Head & Side Buns
         {'id': 'bun_R', 'name': 'Right Braided Hair Bun', 'nameZh': '右侧麻花丸子头', 'group': 'hair', 'zIndex': 11, 'pivot': [225 / W, 535 / H], 'meshCols': 6, 'meshRows': 6, **saved['bun_R']},
         {'id': 'bun_L', 'name': 'Left Braided Hair Bun', 'nameZh': '左侧麻花丸子头', 'group': 'hair', 'zIndex': 12, 'pivot': [638 / W, 530 / H], 'meshCols': 6, 'meshRows': 6, **saved['bun_L']},
         {'id': 'face_base', 'name': 'Chibi Face (4x4 Bezier)', 'nameZh': 'Q版脸部底模（四阶贝塞尔）', 'group': 'head', 'zIndex': 13, 'pivot': head_pivot, 'meshCols': 14, 'meshRows': 14, **saved['face_base']},
-
-        # Heterochromia 8-Layer Eye Jelly + Starry Sparkles
         {'id': 'eye_R_sclera', 'name': 'Right Sclera (Mask)', 'nameZh': '右眼眼白（蒙版）', 'group': 'face', 'zIndex': 14, 'pivot': eye_R['center'], 'meshCols': 8, 'meshRows': 4, **saved['eye_R_sclera']},
         {'id': 'eye_L_sclera', 'name': 'Left Sclera (Mask)', 'nameZh': '左眼眼白（蒙版）', 'group': 'face', 'zIndex': 15, 'pivot': eye_L['center'], 'meshCols': 8, 'meshRows': 4, **saved['eye_L_sclera']},
         {'id': 'eye_R_iris', 'name': 'Right Pink Iris (Jelly)', 'nameZh': '右眼粉瞳虹膜（果冻物理）', 'group': 'face', 'zIndex': 16, 'pivot': eye_R['center'], 'meshCols': 6, 'meshRows': 6, 'clipBy': 'eye_R_sclera', **saved['eye_R_iris']},
@@ -964,23 +1030,19 @@ def main():
         {'id': 'eye_L_crease', 'name': 'Left Double Eyelid', 'nameZh': '左眼双眼皮褶皱', 'group': 'face', 'zIndex': 29, 'pivot': eye_L['center'], 'meshCols': 6, 'meshRows': 2, **saved['eye_L_crease']},
         {'id': 'eye_R_closed', 'name': 'Right Closed Smile', 'nameZh': '右眼微笑闭眼', 'group': 'face', 'zIndex': 30, 'pivot': eye_R['center'], 'meshCols': 8, 'meshRows': 4, **saved['eye_R_closed']},
         {'id': 'eye_L_closed', 'name': 'Left Closed Smile', 'nameZh': '左眼微笑闭眼', 'group': 'face', 'zIndex': 31, 'pivot': eye_L['center'], 'meshCols': 8, 'meshRows': 4, **saved['eye_L_closed']},
-
-        # 6-Layer AIUEO + Cat Mouth (ω)
         {'id': 'mouth_cavity', 'name': 'Mouth Cavity (Mask)', 'nameZh': '口腔内壁（蒙版）', 'group': 'face', 'zIndex': 32, 'pivot': mouth_center, 'meshCols': 8, 'meshRows': 6, **saved['mouth_cavity']},
         {'id': 'mouth_tongue', 'name': 'Mouth Tongue', 'nameZh': '舌头（蒙版裁剪）', 'group': 'face', 'zIndex': 33, 'pivot': mouth_center, 'meshCols': 6, 'meshRows': 4, 'clipBy': 'mouth_cavity', **saved['mouth_tongue']},
         {'id': 'mouth_teeth', 'name': 'Upper Teeth', 'nameZh': '上排牙齿（蒙版裁剪）', 'group': 'face', 'zIndex': 34, 'pivot': mouth_center, 'meshCols': 6, 'meshRows': 2, 'clipBy': 'mouth_cavity', **saved['mouth_teeth']},
         {'id': 'mouth_lip_open', 'name': 'Open Lip Outline', 'nameZh': '张口唇线（A/I/E）', 'group': 'face', 'zIndex': 35, 'pivot': mouth_center, 'meshCols': 8, 'meshRows': 6, **saved['mouth_lip_open']},
         {'id': 'mouth_pout', 'name': 'Rounded Pout O/U', 'nameZh': '嘟嘴圆唇（O/U 专用）', 'group': 'face', 'zIndex': 36, 'pivot': mouth_center, 'meshCols': 6, 'meshRows': 6, **saved['mouth_pout']},
         {'id': 'mouth_closed', 'name': 'Cat Smile Mouth (ω)', 'nameZh': '闭口猫猫嘴（ω）', 'group': 'face', 'zIndex': 37, 'pivot': mouth_center, 'meshCols': 8, 'meshRows': 4, **saved['mouth_closed']},
-
-        # Eyebrows, Front Hair & Cat-Ear Hood + Star Hairpins
         {'id': 'brow_R', 'name': 'Right Eyebrow (Path)', 'nameZh': '右眉毛（三点曲线）', 'group': 'face', 'zIndex': 38, 'pivot': [338 / W, 474 / H], 'meshCols': 8, 'meshRows': 2, **saved['brow_R']},
         {'id': 'brow_L', 'name': 'Left Eyebrow (Path)', 'nameZh': '左眉毛（三点曲线）', 'group': 'face', 'zIndex': 39, 'pivot': [500 / W, 470 / H], 'meshCols': 8, 'meshRows': 2, **saved['brow_L']},
         {'id': 'hair_side_R', 'name': 'Right Framing Hair', 'nameZh': '右修脸侧发（独立物理）', 'group': 'hair', 'zIndex': 40, 'pivot': [290 / W, 435 / H], 'meshCols': 10, 'meshRows': 12, **saved['hair_side_R']},
         {'id': 'hair_side_L', 'name': 'Left Framing Hair', 'nameZh': '左修脸侧发（独立物理）', 'group': 'hair', 'zIndex': 41, 'pivot': [574 / W, 435 / H], 'meshCols': 10, 'meshRows': 12, **saved['hair_side_L']},
         {'id': 'hair_bangs', 'name': 'Center Lavender Bangs', 'nameZh': '中分淡紫刘海', 'group': 'hair', 'zIndex': 42, 'pivot': [0.5, 422 / H], 'meshCols': 14, 'meshRows': 10, **saved['hair_bangs']},
-        {'id': 'cat_ear_R', 'name': 'Right Plush Cat Ear', 'nameZh': '右软萌猫耳（弹性物理）', 'group': 'accessory', 'zIndex': 43, 'pivot': [320 / W, 255 / H], 'meshCols': 8, 'meshRows': 8, **saved['cat_ear_R']},
-        {'id': 'cat_ear_L', 'name': 'Left Plush Cat Ear', 'nameZh': '左软萌猫耳（弹性物理）', 'group': 'accessory', 'zIndex': 44, 'pivot': [545 / W, 255 / H], 'meshCols': 8, 'meshRows': 8, **saved['cat_ear_L']},
+        {'id': 'cat_ear_R', 'name': 'Right Plush Cat Ear', 'nameZh': '右软萌猫耳（弹性物理）', 'group': 'accessory', 'zIndex': 43, 'pivot': [315 / W, 265 / H], 'meshCols': 8, 'meshRows': 8, **saved['cat_ear_R']},
+        {'id': 'cat_ear_L', 'name': 'Left Plush Cat Ear', 'nameZh': '左软萌猫耳（弹性物理）', 'group': 'accessory', 'zIndex': 44, 'pivot': [550 / W, 265 / H], 'meshCols': 8, 'meshRows': 8, **saved['cat_ear_L']},
         {'id': 'hood_main', 'name': 'Cat-Face Hood Beanie', 'nameZh': '猫脸兜帽主体', 'group': 'accessory', 'zIndex': 45, 'pivot': [0.5, 360 / H], 'meshCols': 14, 'meshRows': 12, **saved['hood_main']},
         {'id': 'star_hairpin', 'name': 'Iridescent Star Hairpins', 'nameZh': '炫彩四角星发夹（微光物理）', 'group': 'accessory', 'zIndex': 46, 'pivot': [608 / W, 425 / H], 'meshCols': 6, 'meshRows': 6, **saved['star_hairpin']},
     ]
@@ -993,8 +1055,8 @@ def main():
         clean_parts.append(p2)
 
     manifest = {
-        'modelName': '星猫小魔女 · NB3 Chibi Live2D',
-        'version': '1.0.0-chibi-nb3-47',
+        'modelName': '星猫小魔女 · NB3 Chibi Live2D v2',
+        'version': '2.0.0-chibi-nb3-47-polished',
         'canvasWidth': W,
         'canvasHeight': H,
         'headPivot': head_pivot,
@@ -1008,65 +1070,37 @@ def main():
     with open(os.path.join(OUT_MODEL_DIR, 'rig.json'), 'w', encoding='utf-8') as f:
         json.dump(manifest, f, ensure_ascii=False, indent=2)
 
-    print(f'Successfully emitted {len(clean_parts)} commercial Chibi Live2D parts + rig.json!')
-
-    # Build 3-panel visual QA verification sheet:
-    # Panel 1: Original Master Front
-    # Panel 2: Neutral 47-part assembly
-    # Panel 3: Starry Eyes + Open Mouth + shifted ears/hairpin/tail/charms!
-    comp = Image.new('RGBA', (W * 3, H), (18, 22, 36, 255))
-    comp.alpha_composite(master, (0, 0))
-
-    neutral_ids = [
-        'tail', 'back_hair', 'cape_lower', 'body_inner', 'neck_shadow',
-        'skirt_pleated', 'arm_R', 'arm_L', 'cape_collar', 'pouch_belt', 'star_charm',
-        'bun_R', 'bun_L', 'face_base',
-        'eye_R_sclera', 'eye_L_sclera', 'eye_R_iris', 'eye_L_iris',
-        'eye_R_highlight_sub', 'eye_L_highlight_sub', 'eye_R_highlight_main', 'eye_L_highlight_main',
-        'eye_R_lashes_lower', 'eye_L_lashes_lower', 'eye_R_lashes_upper', 'eye_L_lashes_upper',
-        'eye_R_crease', 'eye_L_crease', 'mouth_closed', 'brow_R', 'brow_L',
-        'hair_side_R', 'hair_side_L', 'hair_bangs',
-        'cat_ear_R', 'cat_ear_L', 'hood_main', 'star_hairpin',
+    # Generate 4x4 zoomed AFTER parts audit sheet (exact same layout as qa_01_before_parts_audit.png!)
+    inspect_ids = [
+        'eye_R_sclera', 'eye_R_iris', 'eye_R_lashes_upper', 'eye_R_closed',
+        'eye_L_sclera', 'eye_L_iris', 'eye_L_lashes_upper', 'eye_L_closed',
+        'hood_main', 'cat_ear_R', 'cat_ear_L', 'star_hairpin',
+        'skirt_pleated', 'body_inner', 'mouth_lip_open', 'mouth_pout',
     ]
-    part_by_id = {p['id']: p for p in clean_parts}
+    cols, rows = 4, 4
+    cell_w, cell_h = 260, 260
+    sheet = Image.new('RGBA', (cols * cell_w, rows * cell_h), (28, 32, 44, 255))
+    draw = ImageDraw.Draw(sheet)
+    for idx, pid in enumerate(inspect_ids):
+        r, c = divmod(idx, cols)
+        ox, oy = c * cell_w, r * cell_h
+        for y in range(oy + 24, oy + cell_h - 6, 12):
+            for x in range(ox + 6, ox + cell_w - 6, 12):
+                col = (52, 58, 74, 255) if ((x // 12 + y // 12) % 2 == 0) else (38, 43, 56, 255)
+                draw.rectangle([x, y, min(ox + cell_w - 7, x + 11), min(oy + cell_h - 7, y + 11)], fill=col)
+        im = Image.open(os.path.join(OUT_PARTS_DIR, f'{pid}.png')).convert('RGBA')
+        max_s = cell_w - 28
+        scale = min(max_s / im.width, (cell_h - 44) / im.height, 3.0)
+        nw, nh = max(1, int(im.width * scale)), max(1, int(im.height * scale))
+        resized = im.resize((nw, nh), Image.Resampling.NEAREST if scale >= 2 else Image.Resampling.LANCZOS)
+        px = ox + (cell_w - nw) // 2
+        py = oy + 26 + ((cell_h - 32) - nh) // 2
+        sheet.alpha_composite(resized, (px, py))
+        draw.text((ox + 10, oy + 6), f'{pid} ({im.width}x{im.height})', fill=(130, 245, 190, 255))
 
-    for pid in neutral_ids:
-        p = part_by_id[pid]
-        img = Image.open(os.path.join(OUT_PARTS_DIR, f'{pid}.png')).convert('RGBA')
-        comp.alpha_composite(img, (W + p['bounds']['x'], p['bounds']['y']))
-
-    alt_ids = [
-        'tail', 'back_hair', 'cape_lower', 'body_inner', 'neck_shadow',
-        'skirt_pleated', 'arm_R', 'arm_L', 'cape_collar', 'pouch_belt', 'star_charm',
-        'bun_R', 'bun_L', 'face_base',
-        'eye_R_sclera', 'eye_L_sclera', 'eye_R_iris', 'eye_L_iris',
-        'eye_R_starry', 'eye_L_starry',
-        'eye_R_lashes_lower', 'eye_L_lashes_lower', 'eye_R_lashes_upper', 'eye_L_lashes_upper',
-        'eye_R_crease', 'eye_L_crease',
-        'mouth_cavity', 'mouth_tongue', 'mouth_teeth', 'mouth_lip_open',
-        'brow_R', 'brow_L',
-        'hair_side_R', 'hair_side_L', 'hair_bangs',
-        'cat_ear_R', 'cat_ear_L', 'hood_main', 'star_hairpin',
-    ]
-    for pid in alt_ids:
-        p = part_by_id[pid]
-        img = Image.open(os.path.join(OUT_PARTS_DIR, f'{pid}.png')).convert('RGBA')
-        sx, sy = 0, 0
-        if pid == 'tail':
-            sx, sy = 14, -12
-        elif pid == 'star_hairpin':
-            sx, sy = 10, -8
-        elif pid == 'cat_ear_R':
-            sx, sy = -8, -10
-        elif pid == 'cat_ear_L':
-            sx, sy = 8, -10
-        elif pid == 'star_charm':
-            sx, sy = -12, 0
-        comp.alpha_composite(img, (W * 2 + p['bounds']['x'] + sx, p['bounds']['y'] + sy))
-
-    out_qa = os.path.join(SCRATCH_DIR, 'verify_chibi_rig.png')
-    comp.save(out_qa)
-    print('Wrote 3-panel visual QA sheet to', out_qa)
+    out_audit = os.path.join(ART_DIR, 'qa_02_after_parts_audit.png')
+    sheet.save(out_audit)
+    print(f'Emitted {len(clean_parts)} v2 polished parts + saved {out_audit}')
 
 
 if __name__ == '__main__':
